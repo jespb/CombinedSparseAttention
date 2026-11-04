@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import multiprocessing as mp
 import os
+import sys
 import tempfile
 import time
 from dataclasses import asdict, dataclass, field
@@ -149,9 +150,28 @@ def _export_patch_env(windows: dict[int, int], settings) -> None:
     variable and `vllm_plugin/swa_bench_plugin.py` reapplies it inside each
     worker via vLLM's `vllm.general_plugins` hook.
 
+    The plugin also has to be *discoverable*, which means `vllm_plugin/` on
+    `PYTHONPATH` -- `importlib.metadata` finds the entry point through the
+    sibling `.dist-info`. That used to be arranged by a cluster environment
+    script, which meant that anywhere else the engine silently built a STOCK
+    model while the run was labelled as cropped. It is done here instead, at the
+    single point every path exporting the patch goes through.
+
     Always set, never conditionally: an empty `windows` is the stock arm and the
     plugin must see "crop nothing" rather than a stale value from an earlier run.
     """
+    plugin_dir = str(Path(__file__).resolve().parent.parent / "vllm_plugin")
+    existing = os.environ.get("PYTHONPATH", "")
+    if plugin_dir not in existing.split(os.pathsep):
+        os.environ["PYTHONPATH"] = (
+            os.pathsep.join([plugin_dir, existing]) if existing else plugin_dir)
+    # PYTHONPATH alone is not enough. `multiprocessing`'s spawn start method
+    # sends the parent's `sys.path` to the child and installs it there, which
+    # overrides what PYTHONPATH put in place -- so the directory has to be on
+    # this process's `sys.path` as well, or the child never sees it.
+    if plugin_dir not in sys.path:
+        sys.path.insert(0, plugin_dir)
+
     os.environ["SWA_BENCH_PATCH"] = json.dumps({
         "windows": {str(k): int(v) for k, v in (windows or {}).items()},
         "num_sinks": getattr(settings, "num_sinks", 0),

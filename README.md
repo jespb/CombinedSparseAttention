@@ -142,23 +142,110 @@ population, more generations, or a wider accuracy margin.
 
 ## Route B — measure a configuration you already have
 
-One exponent per full-attention layer: `2**k` tokens, `16` meaning leave that
-layer at full attention.
+If you already know the configuration you want — from `pick_best.py`, from a
+paper, or just a uniform setting you want to check — this scores it against the
+unmodified model on the same examples.
 
 ```bash
 python run_final_eval.py \
     --model $MODEL \
     --vector 8 8 8 16 8 8 10 8 \
-    --quest-budget 1024 --quest-page 32 --quest-fused --quest-refresh 32 \
+    --quest-budget 1024 --quest-page 16 --quest-fused --quest-refresh 32 \
+    --attention-backend TRITON_ATTN \
     --tasks longbench --limit 100
 ```
 
-Run `--baseline-only` first to lay down the stock reference. Every candidate is
-then reported as a paired difference against it, with a 95% confidence interval,
-on the same examples under greedy decoding.
+### The configuration
 
-To deploy a configuration rather than score it, see
-`examples/generate_with_quest.py` below.
+| parameter | what it means |
+|---|---|
+| `--vector k k k ...` | **one exponent per full-attention layer**, in model order: that layer attends to the last `2**k` tokens. `16` means leave the layer at full attention. The example above crops eight layers to 256, 256, 256, full, 256, 256, 1024, 256. The length must equal the model's full-attention layer count, or it is refused |
+| `--quest-budget N` | tokens that page-level top-k retrieves per layer, *in addition* to the window. `0` turns Quest off and leaves a plain sliding window |
+| `--quest-page N` | tokens per page — selection granularity. Smaller pages select more precisely and cost more to score. It must divide, or be a multiple of, vLLM's KV block size; a hybrid model raises that block size to match its recurrent page size (528 on the reference model, so 16 works and 32 is refused outright) |
+| `--quest-fused` | use the fused Triton decode kernel. Faster, and not bit-identical to the PyTorch path, so results carry their own tag |
+| `--quest-refresh N` | re-select pages only every `N` decode steps instead of every step. `0` = every step. Implies `--quest-fused`, and turns prefix caching off |
+| `--quest-budgets N N ...` | a per-layer budget instead of one global `--quest-budget`, one value per full-attention layer — what a pair-mode search produces |
+| `--prefix-tokens N` | leading tokens every cropped layer pins in addition to its window (attention sinks). Measured per task when left unset |
+| `--approach {2,3,4}` | `2` plain window, `3` window plus a retained prefix, `4` prefix placed by SnapKV |
+
+### The evaluation
+
+| parameter | what it means |
+|---|---|
+| `--tasks ...` | task names or suite aliases, several allowed |
+| `--limit N` / `--offset N` | how many examples per task, and where to start. Use `--offset` to score on samples the search never saw |
+| `--baseline-only` | run only the stock model. **Do this first**: every candidate is reported as a paired difference against that reference, with a 95% confidence interval, on the same examples under greedy decoding |
+| `--attention-backend` | required for Quest and the sink paths, which read FlashAttention's impl surface and cache layout. vLLM picks FlashInfer by default on sm100, which silently reorders the KV metadata so Quest reads the wrong pages — pass `TRITON_ATTN` unless you have checked otherwise for your model |
+| `--data-parallel N` | **defaults to 3**, i.e. three GPUs. Set it to `1` on a single-GPU machine, or pass `--gpus 0` |
+| `--results-dir` / `--report` | where per-run files and the summary JSON go. Finished runs are cached there and reused |
+| `--thinking` | enable the model's `<think>` block. Off by default: on a long haystack a thinking model may transcribe the context until it hits the token limit and never produce an answer. `metrics.num_truncated` counts those |
+
+### Deploying it rather than scoring it
+
+To *use* a configuration instead of measuring it, see
+[Deploying a configuration](#deploying-a-configuration) below.
+`examples/generate_with_quest.py` applies a uniform configuration — every
+full-attention layer at the same window — and generates text with it, which is
+also the quickest way to confirm a configuration still produces sane output:
+
+```bash
+python examples/generate_with_quest.py --model $MODEL \
+    --window 256 --quest-budget 1024
+```
+
+---
+
+## Deploying a configuration
+
+`examples/serve_with_quest.py` starts a normal vLLM **OpenAI-compatible HTTP
+server** whose attention layers carry your configuration. Any other process then
+talks to it through the usual endpoints — the OpenAI client, curl, LangChain,
+anything that speaks that API.
+
+```bash
+# uniform: every full-attention layer at window 256 with Quest budget 1024
+python examples/serve_with_quest.py --model $MODEL \
+    --port 8000 --served-model-name sparse
+
+# a searched configuration, one exponent per full-attention layer
+python examples/serve_with_quest.py --model $MODEL \
+    --vector 8 8 8 16 8 8 10 8 --quest-budget 1024 \
+    --port 8000 --served-model-name sparse
+```
+
+It takes the same configuration flags as `generate_with_quest.py`
+(`--window` or `--vector`, `--quest-budget`, `--quest-page`, `--quest-refresh`,
+`--sink-tokens`). **Every other flag is passed to `vllm serve` unchanged**, so
+`--tensor-parallel-size`, `--max-model-len`, `--host`, `--api-key` and
+`--served-model-name` work as they always do — the last of these is what the
+`model` field in the requests below refers to.
+
+From another process:
+
+```bash
+curl http://localhost:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "sparse", "messages":
+       [{"role": "user", "content": "What is the capital of Japan?"}]}'
+```
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="none")
+print(client.chat.completions.create(
+    model="sparse",
+    messages=[{"role": "user", "content": "What is the capital of Japan?"}],
+).choices[0].message.content)
+```
+
+**Check the startup log for one `[swa-plugin] pid NNN: patched N layers` line
+per engine process.** The server does not build the model in the process you
+launched: vLLM *spawns* its engine core and its tensor-parallel workers, and a
+spawned process starts from a clean import with no module state. The
+configuration therefore travels to them as JSON in the `SWA_BENCH_PATCH`
+environment variable, which `vllm_plugin/` reads back through vLLM's
+`vllm.general_plugins` hook. If those lines are missing, the model is serving
+stock weights at full attention and nothing else will tell you.
 
 ---
 
@@ -180,7 +267,7 @@ python throughput/plot_throughput_sweep.py results/sweep/*.json
 
 # Verifying your install
 
-Four checks, smallest first. Together they exercise every path in the
+Five checks, smallest first. Together they exercise every path in the
 repository. The commands below are the ones actually used to verify this code;
 each is sized to finish quickly rather than to produce a publishable number.
 
@@ -225,14 +312,48 @@ python examples/generate_with_quest.py --model $MODEL \
     --window 256 --quest-budget 1024
 ```
 
-Expect `cropped 8 of 8 full-attention layers to [256], Quest budget 1024` (your
-layer count will differ), then two answers: step-by-step reasoning about the
-train journey, cut off by the 64-token limit, and `Tokyo` for the capital.
-Incoherent output here means the attention backend is wrong — see
-[Things that will bite you](#things-that-will-bite-you) — not that the search
-is broken.
+Expect, in order:
 
-## 4. Run a two-generation search
+1. `cropped 8 of 8 full-attention layers to [256], ...` — your layer count will
+   differ;
+2. **one `[swa-plugin] pid NNN: patched 8 layers` line per engine process**;
+3. two answers: step-by-step reasoning about the train journey, cut off by the
+   64-token limit, and `Tokyo` for the capital.
+
+Line 2 is the one that matters. vLLM builds the model in a process it *spawns*,
+so a patch applied only in the launching process never reaches it — and a stock
+model answers both questions perfectly well. Coherent output is evidence the
+engine works, not that your configuration was applied.
+
+## 4. Serve the model and call it from another process
+
+```bash
+python examples/serve_with_quest.py --model $MODEL \
+    --window 256 --quest-budget 1024 --port 8000 --max-model-len 4096 \
+    --served-model-name sparse
+```
+
+Wait for vLLM's `Application startup complete`, then from a *different* shell:
+
+```bash
+curl -s http://localhost:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"sparse","messages":[{"role":"user",
+       "content":"What is the capital of Japan? Answer in one word."}],
+       "max_tokens":256,"temperature":0}'
+```
+
+Expect a well-formed `chat.completion` object whose `model` is `sparse`. Give
+it a generous `max_tokens`: a thinking model spends the first tokens on its
+reasoning preamble, so a small budget returns a `finish_reason` of `length` and
+no answer — which says nothing about whether serving worked.
+
+What actually tells you the configuration was applied is the server's own log:
+one `[swa-plugin] pid NNN: patched N layers` line for the launching process and
+one for the engine core. Without them you are serving the stock model at full
+attention, and no API response can distinguish the two.
+
+## 5. Run a two-generation search
 
 The whole of Route A, shrunk: 4 candidates, 2 generations, 10 samples per
 evaluation.
@@ -300,42 +421,6 @@ and the test still passed.
 
 ---
 
-## Things that will bite you
-
-**Pick the attention backend deliberately.** With `head_dim` 256,
-FlashAttention's SM100 kernel fails outright. FlashInfer is worse: it reorders
-the KV metadata, so Quest reads the wrong pages and returns plausible, wrong
-numbers with no error at all. Pass `--attention-backend TRITON_ATTN` unless you
-have checked otherwise for your model.
-
-**Below about 32k context, cropping is a slowdown.** The selection overhead is
-not repaid when there is little to skip. The gain comes from the baseline's cost
-growing with context while a cropped model's stays flat, so quoting a speedup
-without the context length it was measured at is meaningless.
-
-**A window wider than the break-even point is strictly worse than no window.**
-The windowed kernel costs several times more per key than the full-attention
-path, so a wide window crops the model *and* costs throughput. Cost is therefore
-not monotone in the window size; `fit_model.py` prints where your model's
-break-even falls. See `throughput/README.md`.
-
-**Hold out what the search saw.** The search optimises against the tasks you
-give it, on the samples you give it. Validate on different samples (`--offset`)
-or you are reporting training accuracy.
-
-**Heterogeneous windows are supported** by vLLM 0.24: several window sizes plus
-full-attention layers build and run in one KV cache. The attention block size
-may be raised to match a hybrid model's recurrent page size, so windows below it
-cost accuracy without saving proportional memory.
-
-**Thinking modes may not terminate** on long-context retrieval tasks: the model
-finds the answer, then transcribes the haystack until it hits the token limit,
-and never closes the thinking block. There is then no answer to score, and a
-truncated ramble can collect credit for a word it happened to say.
-`metrics.num_truncated` counts those — check it before trusting a number.
-
----
-
 ## Layout
 
 | | |
@@ -346,11 +431,20 @@ truncated ramble can collect credit for a word it happened to say.
 | `run_final_eval.py` | evaluate one configuration against the stock model |
 | `phase_a.py` | per-layer criticality, to narrow the search space first |
 | `throughput/` | cost-model fitting and decode-speed measurement |
-| `examples/` | deploying one configuration in vLLM |
+| `examples/generate_with_quest.py` | apply one configuration and generate text |
+| `examples/serve_with_quest.py` | serve one configuration over the OpenAI HTTP API |
 | `vllm_plugin/` | reinstalls the attention patch inside spawned TP workers |
 | `tests/` | the test suite |
 
-`vllm_plugin/` is required for any run with `--tensor-parallel > 1`. vLLM
-*spawns* its workers rather than forking them, so a worker re-imports a clean
-module and the attention patch is gone — the model would run stock while the run
-was labelled as cropped. The plugin reinstalls it inside every worker process.
+`vllm_plugin/` is what carries the configuration into processes vLLM spawns —
+its engine core, and every tensor-parallel worker. A spawned process re-imports
+a clean module, so an attention patch applied in the launching process is simply
+gone there, and the model runs stock while the run is labelled as cropped. The
+plugin reinstalls it from the `SWA_BENCH_PATCH` environment variable through
+vLLM's `vllm.general_plugins` hook, which runs in every process before the model
+is built.
+
+You do not have to set anything up for this: `swa_bench.engine` puts
+`vllm_plugin/` on `PYTHONPATH` and `sys.path` itself whenever it exports the
+patch. What you should do is check for the `[swa-plugin]` lines, because
+nothing else distinguishes a correctly configured run from a stock one.

@@ -53,7 +53,9 @@ from swa_bench import gpus, ledger as ledger_mod, nsga2, results
 from swa_bench.engine import GenerationSettings
 from swa_bench.evaluate import evaluate
 
-DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
+# The model the built-in cost coefficients (throughput_model.PLAIN) were
+# fitted to. Any other model needs its own --throughput-fit.
+FITTED_MODEL = "Qwen/Qwen3.5-4B"
 
 
 def free_mib(gpu: int) -> int:
@@ -93,7 +95,7 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--task", default="gsm8k")
     p.add_argument("--split", default=None)
-    p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--model", required=True)
     p.add_argument("--limit", type=int, default=200, help="samples per evaluation")
     p.add_argument("--offset", type=int, default=0)
 
@@ -281,9 +283,9 @@ def main() -> None:
             raise SystemExit(f"{args.throughput_fit} is for {fit['model']} at budget "
                              f"{fit['snapkv_budget']}, not {args.model} at {args.snapkv_budget}")
         nsga2.set_alphabet(fit["alphabet"])
-    elif args.model != DEFAULT_MODEL and args.cost_objective == "time":
+    elif args.model != FITTED_MODEL and args.cost_objective == "time":
         raise SystemExit(f"{args.model} needs --throughput-fit; the built-in cost "
-                         f"model is {DEFAULT_MODEL}'s")
+                         f"model is {FITTED_MODEL}'s")
     if not args.quest_budget:
         nsga2.select_cost(args.cost_objective, prefix=bool(args.num_sinks),
                           extra_keys=0 if fit else args.snapkv_budget, fit=fit)

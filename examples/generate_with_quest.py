@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Deploy one configuration in vLLM and generate text with it.
+r"""Deploy one configuration in vLLM and generate text with it.
 
 The smallest complete use of the library: crop every full-attention layer to a
 uniform window, put Quest on top, build a normal vLLM `LLM`, and ask it a
@@ -19,6 +19,9 @@ The four calls that matter, in order:
 
 They must all happen before the engine is built: the patch replaces the
 attention class the model is constructed from, so it has no effect afterwards.
+
+To serve the same configuration over an HTTP API instead of generating here,
+see `serve_with_quest.py`.
 """
 
 from __future__ import annotations
@@ -41,9 +44,18 @@ def main() -> None:
                    help="uniform sliding window, in tokens (default 256)")
     p.add_argument("--quest-budget", type=int, default=1024,
                    help="tokens page top-k retrieves per layer; 0 disables Quest")
-    p.add_argument("--quest-page", type=int, default=32)
+    p.add_argument("--quest-page", type=int, default=16,
+                   help="tokens per Quest page. Must divide, or be a "
+                        "multiple of, vLLM's KV block size -- which a "
+                        "hybrid model raises to match its recurrent "
+                        "page size (528 on the reference model, so 32 "
+                        "is refused and 16 is not)")
     p.add_argument("--quest-refresh", type=int, default=32,
                    help="decode steps between page re-selections; 1 = every step")
+    p.add_argument("--sink-tokens", type=int, default=256,
+                   help="leading tokens every cropped layer pins IN ADDITION to "
+                        "its window (StreamingLLM attention sinks); 0 for a "
+                        "plain sliding window")
     p.add_argument("--max-model-len", type=int, default=4096)
     p.add_argument("--attention-backend", default="TRITON_ATTN")
     p.add_argument("--prompt", action="append", default=None,
@@ -51,6 +63,7 @@ def main() -> None:
     args = p.parse_args()
 
     from swa_bench import encoding as enc
+    from swa_bench.engine import GenerationSettings, _export_patch_env
     from swa_bench.quest_attention import configure_quest
     from swa_bench.vllm_patch import apply_sliding_window_patch
     from vllm import LLM, SamplingParams
@@ -62,13 +75,32 @@ def main() -> None:
     vector = enc.validate_vector([exponent] * len(full), len(full))
     windows = enc.vector_windows(vector, full)
 
+    # The configuration has to reach the process that BUILDS the model, and
+    # that is not this one: vLLM runs its engine core in a process it spawns,
+    # which starts from a clean import. So install it twice --
+    #   here, for any path that does build in-process, and
+    #   in SWA_BENCH_PATCH, which the spawned process reads back through
+    #   vllm_plugin/ (vLLM's `vllm.general_plugins` hook).
+    # Without the second, the engine serves a STOCK model and the output still
+    # looks fine, which is the whole difficulty.
     if args.quest_budget:
         configure_quest(args.quest_budget, args.quest_page,
                         fused=True, refresh=args.quest_refresh)
-    apply_sliding_window_patch(windows, args.window, False)
+    apply_sliding_window_patch(windows, args.sink_tokens, False)
+
+    _export_patch_env(windows, GenerationSettings(
+        model=args.model,
+        num_sinks=args.sink_tokens,
+        quest_budget=args.quest_budget,
+        quest_page=args.quest_page,
+        quest_fused=bool(args.quest_budget),
+        quest_refresh=args.quest_refresh,
+    ))
     print(f"cropped {len(windows)} of {len(full)} full-attention layers to "
-          f"{sorted(set(windows.values()))}, Quest budget {args.quest_budget}",
-          flush=True)
+          f"{sorted(set(windows.values()))}, Quest budget {args.quest_budget}, "
+          f"pinned sinks {args.sink_tokens}", flush=True)
+    print("expect one '[swa-plugin] ... patched N layers' line per engine "
+          "process below; without it the model is running stock", flush=True)
 
     llm = LLM(model=args.model, max_model_len=args.max_model_len,
               gpu_memory_utilization=0.85,

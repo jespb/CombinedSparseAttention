@@ -38,8 +38,6 @@ from pathlib import Path
 from swa_bench import encoding as enc
 from swa_bench import gpus
 
-DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
-
 
 def _worker(
     gpu_id: int,
@@ -205,7 +203,7 @@ def measure(gpu_id: int, model: str, windows: dict[int, int], **kwargs) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--model", required=True)
     parser.add_argument("--context-lengths", type=int, nargs="+", default=[2048, 8192, 32768])
     parser.add_argument("--output-tokens", type=int, default=128)
     parser.add_argument("--batch", type=int, default=32)

@@ -45,7 +45,6 @@ from swa_bench import gpus, results
 from swa_bench.engine import GenerationSettings
 from swa_bench.evaluate import evaluate
 
-DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
 # Enough headroom above the longest measured prompt that rounding never truncates.
 PROMPT_HEADROOM = 512
 
@@ -106,7 +105,7 @@ def parse_args() -> argparse.Namespace:
         help="approach 4: how many KV blocks of dynamically placed sink to allow "
         "per cropped layer, on top of the window and the prefix.",
     )
-    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--model", required=True)
     parser.add_argument("--limit", type=int, default=100, help="samples per task")
     parser.add_argument("--offset", type=int, default=0)
 

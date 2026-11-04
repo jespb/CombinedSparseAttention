@@ -95,10 +95,16 @@ def stub_the_gpu_work():
         run_final_eval.gpus.pick_free_gpus = real_pick
 
 
+# `--model` is required by the driver, so every invocation here needs one. Only
+# its tokenizer and config are read -- `evaluate` is stubbed, so no weights are
+# ever loaded and no GPU is touched.
+MODEL = "Qwen/Qwen3.5-4B"
+
+
 def run_driver(argv: list[str]) -> None:
     CALLS.clear()
     original_argv = sys.argv
-    sys.argv = ["run_final_eval.py", *argv]
+    sys.argv = ["run_final_eval.py", "--model", MODEL, *argv]
     try:
         run_final_eval.main()
     finally:
