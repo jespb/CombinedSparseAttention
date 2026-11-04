@@ -1,0 +1,4 @@
+Metadata-Version: 2.1
+Name: swa-bench-plugin
+Version: 1.0
+Summary: Installs the swa_bench attention patch inside every vLLM process (incl. spawned TP workers)

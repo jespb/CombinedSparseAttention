@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swa-bench"
+version = "0.1.0"
+description = "Per-layer sparse-attention configuration search for hybrid-attention LLMs"
+readme = "README.md"
+requires-python = ">=3.10"
+# Runtime pins live in requirements.txt: vLLM and torch builds are chosen to
+# match a specific CUDA/driver combination, which a dependency resolver should
+# not be deciding on the user's behalf.
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest"]
+plot = ["matplotlib"]
+
+[tool.setuptools]
+# Only the library is importable. The pipeline entry points stay top-level
+# scripts, run as `python search_nsga2.py ...` from the repository root.
+packages = ["swa_bench"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,24 @@
+# Core runtime. vLLM must be recent enough to register the architecture you are
+# loading; 0.24 is what this code was developed and tested against, and it is
+# also the version whose KV-cache-group handling the heterogeneous-window
+# support relies on.
+vllm>=0.24.0
+transformers>=5.13.0
+torch>=2.11.0
+datasets>=4.0.0
+huggingface_hub
+numpy
+
+# LongBench scoring. The official metrics use these directly -- rouge for the
+# summarisation subsets, jieba for the Chinese ones, fuzzywuzzy for the code
+# completion subsets. Scores will not match published numbers without them.
+rouge
+jieba
+fuzzywuzzy
+python-Levenshtein
+
+# Optional: throughput/plot_throughput_sweep.py
+matplotlib
+
+# Tests
+pytest
